@@ -1,280 +1,157 @@
-# Every request of docs/DEMO.md, in order. Run them one by one with the green arrow (Rider)
-# or 'Send Request' (VS Code REST Client). Start from fresh data: docker compose down -v; docker compose up -d --build
-# Lines starting with '# >' are commands for the terminal, not requests.
+# Three demos: the circuit breaker (Book Service down, Book Service slow) and a MemberDeleted event
+# waiting in RabbitMQ. Run the requests one by one with the green arrow in Rider.
+# Lines starting with '# >' are PowerShell commands for the terminal, not requests.
+# The full demo script with all seven scenarios is docs/DEMO.md.
 #
-# The gateway has no login: every /api request sends the API key in X-Api-Key.
+# Before you start (two terminals):
+# > docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d --wait     (debug: opens the RabbitMQ page)
+# > docker compose logs -f api-gateway book-service notification-service     (keep this one open)
+#
+# Give the circuit breaker a 30 second window instead of 10, so it still opens when you take a few
+# seconds between clicks (Externalized Configuration: no rebuild, only the gateway restarts):
+# > $env:CIRCUIT_SAMPLING_SECONDS=30; docker compose up -d --wait api-gateway
 
 @baseUrl = http://localhost:5000
 @apiKey = dev-api-key
 
 
 # ============================================================================
-# Scenario 1. Normal flow
-# API Gateway (routing + API key), API Composition, Database per Service.
+# Demo 1. The Book Service is down
+# Circuit breaker opens, the overview gives a partial answer, the trial call closes it again.
 # ============================================================================
 
-### Health (no key needed)
-# Healthy. /health is open so Docker can call it.
-GET {{baseUrl}}/health
+# The breaker counts every call to the Book Service in the window, successful ones too. So don't call
+# the Book Service in the 30 s before 1.2, or the circuit opens one request earlier than described.
 
-### Books without API key -> 401
-# The gateway stops it before any service sees it.
-GET {{baseUrl}}/api/books
-
-### Books with API key
-# 7 books, forwarded to the Book Service as GET /books.
-GET {{baseUrl}}/api/books
-X-Api-Key: {{apiKey}}
-
-### Loans of Anna (only ids)
-# The Loan Service only knows bookId, not titles.
-GET {{baseUrl}}/api/loans?memberId=1
-X-Api-Key: {{apiKey}}
-
-### Overview of Anna
-# Member + 3 loans + titles from three services, "degraded": [].
-GET {{baseUrl}}/api/members/1/overview
-X-Api-Key: {{apiKey}}
-
-
-# ============================================================================
-# Scenario 2. Book Service down
-# Circuit Breaker, API Composition fallback, Health Check API.
-# ============================================================================
-
-### Circuits (all Closed)
+### 1.1 All circuits are Closed (this endpoint doesn't call the services, so it doesn't count)
 GET {{baseUrl}}/api/diagnostics/circuits
 X-Api-Key: {{apiKey}}
 
 # > docker compose stop book-service
 
-### Overview, Book Service down (send 3x)
-# 1st: a few seconds (timeouts + retries), the circuit opens in the 1st or 2nd, then milliseconds. "book": null, "degraded": ["book-service"].
+### 1.2 Overview, 1st time: about 6.5 s (3 attempts x 2 s timeout), still 200 but "book": null, "degraded": ["book-service"]
 GET {{baseUrl}}/api/members/1/overview
 X-Api-Key: {{apiKey}}
 
-### Book 1 -> 503, circuit Open
-# 503 at once: "error": "book-service unavailable", "circuit": "Open".
-GET {{baseUrl}}/api/books/1
-X-Api-Key: {{apiKey}}
-
-### Circuits (book-service Open)
-GET {{baseUrl}}/api/diagnostics/circuits
-X-Api-Key: {{apiKey}}
-
-# > docker compose start book-service   (wait until healthy and 15 s have passed)
-
-### Book 1 -> 200 (trial call closes the circuit)
-# Logs: Open -> HALF-OPEN -> CLOSED.
-GET {{baseUrl}}/api/books/1
-X-Api-Key: {{apiKey}}
-
-### Circuits (all Closed again)
-GET {{baseUrl}}/api/diagnostics/circuits
-X-Api-Key: {{apiKey}}
-
-
-# ============================================================================
-# Scenario 3. Book Service slow or flaky
-# Circuit Breaker, timeout + retry (Polly), Externalized Configuration.
-# ============================================================================
-
-# > bash: BOOK_FAULT_DELAY_MS=3000 docker compose up -d book-service
-
-# > PowerShell: $env:BOOK_FAULT_DELAY_MS=3000; docker compose up -d book-service
-
-### Slow book (send 3x)
-# 1st: 503 after ~6 s (3 timeouts), 2nd: circuit opens, 3rd: 503 in milliseconds.
-GET {{baseUrl}}/api/books/1
-X-Api-Key: {{apiKey}}
-
-### Circuits (book-service Open)
-GET {{baseUrl}}/api/diagnostics/circuits
-X-Api-Key: {{apiKey}}
-
-# > bash: BOOK_FAULT_FAILURE_RATE=0.3 docker compose up -d book-service
-
-# > PowerShell: Remove-Item Env:BOOK_FAULT_DELAY_MS; $env:BOOK_FAULT_FAILURE_RATE=0.3; docker compose up -d book-service
-
-# > wait 15 s for the circuit
-
-### Flaky book (send a few times)
-# First 200s (logs: 'attempt 1 failed (HTTP 500), retrying'), then the low-threshold circuit opens anyway.
-GET {{baseUrl}}/api/books/1
-X-Api-Key: {{apiKey}}
-
-# > bash: docker compose up -d book-service
-
-# > PowerShell: Remove-Item Env:BOOK_FAULT_FAILURE_RATE; docker compose up -d book-service
-
-
-# ============================================================================
-# Scenario 4. Delete a member who still has books
-# Saga: pivot says no, step 1 is compensated.
-# ============================================================================
-
-### Overview of Anna (2 books out)
+### 1.3 Overview, 2nd time: about 2 s. The log shows "Circuit for book-service: ... -> OPEN for 15s"
 GET {{baseUrl}}/api/members/1/overview
 X-Api-Key: {{apiKey}}
 
-### Delete Anna -> 202
-# 202 Accepted, Location: /api/members/1/deletion, state Running.
-DELETE {{baseUrl}}/api/members/1
+### 1.4 Overview, 3rd time: a few ms. The circuit is open, so the gateway does not even try
+GET {{baseUrl}}/api/members/1/overview
 X-Api-Key: {{apiKey}}
 
-### Saga status -> Failed
-# "state": "Failed", "failureReason": "The member still has 2 book(s) on loan."
-GET {{baseUrl}}/api/members/1/deletion
+### 1.5 A book directly: 503 at once, "circuit": "Open"
+GET {{baseUrl}}/api/books/1
 X-Api-Key: {{apiKey}}
 
-### Anna is Active again
-GET {{baseUrl}}/api/members/1
+### 1.6 Only book-service is Open, the other circuits stay Closed
+GET {{baseUrl}}/api/diagnostics/circuits
 X-Api-Key: {{apiKey}}
 
+# > docker compose start book-service
+# Wait until 15 s have passed since the OPEN line in the log. The circuit does NOT switch by itself:
+# Polly only checks on the next call, so 1.7 is the trial call.
 
-# ============================================================================
-# Scenario 5. Delete a member without active loans
-# Saga happy path, anonymized loan history.
-# ============================================================================
-
-### Loans of Bram (all returned)
-GET {{baseUrl}}/api/loans?memberId=2
+### 1.7 Trial call: 200. The log shows "Open -> HALF-OPEN" and then "HalfOpen -> CLOSED"
+GET {{baseUrl}}/api/books/1
 X-Api-Key: {{apiKey}}
 
-### Delete Bram -> 202
-DELETE {{baseUrl}}/api/members/2
-X-Api-Key: {{apiKey}}
-
-### Saga status -> Completed
-GET {{baseUrl}}/api/members/2/deletion
-X-Api-Key: {{apiKey}}
-
-### Bram is anonymized
-# "name": "", "cardNumber": null, "status": "Deleted".
-GET {{baseUrl}}/api/members/2
-X-Api-Key: {{apiKey}}
-
-### No loans point to Bram any more
-# []
-GET {{baseUrl}}/api/loans?memberId=2
-X-Api-Key: {{apiKey}}
-
-### All loans (Bram's have memberId null)
-GET {{baseUrl}}/api/loans
-X-Api-Key: {{apiKey}}
-
-### Borrow as deleted member -> 409
-POST {{baseUrl}}/api/loans
-X-Api-Key: {{apiKey}}
-Content-Type: application/json
-
-{"memberId": 2, "bookId": 3}
-
-### Delete Bram again -> 409
-DELETE {{baseUrl}}/api/members/2
-X-Api-Key: {{apiKey}}
-
-### Bram's notifications are gone too (MemberDeleted event, not a saga step)
-GET {{baseUrl}}/api/notifications?memberId=2
+### 1.8 Everything Closed again
+GET {{baseUrl}}/api/diagnostics/circuits
 X-Api-Key: {{apiKey}}
 
 
 # ============================================================================
-# Scenario 6. Delete a member while the Loan Service is down
-# Saga: saved state, retries, eventual consistency.
+# Demo 2. The Book Service is running, but slow
+# The health check says "healthy", the circuit breaker sees the real traffic. A failed trial call
+# opens the circuit again; a working one closes it.
 # ============================================================================
 
-# > docker compose stop loan-service
+# Wait 30 s after the trial call of demo 1, so that successful call has left the window.
+# > $env:BOOK_FAULT_DELAY_MS=3000; docker compose up -d --wait book-service
+# > docker compose ps        (book-service is still "healthy": /health is not delayed)
 
-### Delete Daan -> 202
-# Step 1 only needs member_db, so this still works.
-DELETE {{baseUrl}}/api/members/4
+### 2.1 Slow book, 1st time: 503 after about 6.5 s (3 timeouts of 2 s)
+GET {{baseUrl}}/api/books/1
 X-Api-Key: {{apiKey}}
 
-### Saga status -> Running, waiting (send a few times)
-# currentStep CheckActiveLoans, retryCount going up, failureReason 'Waiting for the Loan Service'.
-GET {{baseUrl}}/api/members/4/deletion
+### 2.2 Slow book, 2nd time: the circuit opens during this request, 503 after about 2 s
+GET {{baseUrl}}/api/books/1
 X-Api-Key: {{apiKey}}
 
-### Daan is PendingDeletion
-GET {{baseUrl}}/api/members/4
+### 2.3 Slow book, 3rd time: 503 in a few ms, "circuit": "Open"
+GET {{baseUrl}}/api/books/1
 X-Api-Key: {{apiKey}}
 
-# > docker compose start loan-service
+# Wait 15 s. The Book Service is still slow.
 
-### Borrow while PendingDeletion -> 409 (be quick)
-# Only before the worker's next retry.
-POST {{baseUrl}}/api/loans
-X-Api-Key: {{apiKey}}
-Content-Type: application/json
-
-{"memberId": 4, "bookId": 3}
-
-### Saga status -> Completed (within ~30 s)
-GET {{baseUrl}}/api/members/4/deletion
+### 2.4 Trial call while still slow: 503 after 2 s. The log shows "Open -> HALF-OPEN", then "-> OPEN for 15s" again
+GET {{baseUrl}}/api/books/1
 X-Api-Key: {{apiKey}}
 
-### Daan is Deleted
-GET {{baseUrl}}/api/members/4
+# Now fix the service while the circuit is open (nobody calls it during the break):
+# > Remove-Item Env:BOOK_FAULT_DELAY_MS; docker compose up -d --wait book-service
+# Wait until 15 s have passed since the last OPEN line.
+
+### 2.5 Trial call with a fast service: 200 in about 100 ms. The log shows "HALF-OPEN" and then "CLOSED"
+GET {{baseUrl}}/api/books/1
+X-Api-Key: {{apiKey}}
+
+### 2.6 Everything Closed again
+GET {{baseUrl}}/api/diagnostics/circuits
 X-Api-Key: {{apiKey}}
 
 
 # ============================================================================
-# Scenario 7. Services that are not saga steps
-# Saga + MemberDeleted event through RabbitMQ, Transactional Outbox.
+# Demo 3. A MemberDeleted event waits in RabbitMQ
+# The saga completes without the Notification Service; the event waits in the queue until the
+# service is back (Transactional Outbox + RabbitMQ + idempotent consumer).
+# Watch it at http://localhost:15672 (library / rabbit_password; start with docker-compose.debug.yml
+# to open that port), tab "Queues", queue notification-service.member-deleted.
 # ============================================================================
 
-### Eva's notifications (1, with her e-mail address)
-GET {{baseUrl}}/api/notifications?memberId=5
-X-Api-Key: {{apiKey}}
-
-# > docker compose stop notification-service
-
-### Delete Eva -> 202
-DELETE {{baseUrl}}/api/members/5
-X-Api-Key: {{apiKey}}
-
-### Saga status -> Completed within seconds (did not wait for the Notification Service)
-GET {{baseUrl}}/api/members/5/deletion
-X-Api-Key: {{apiKey}}
-
-# > docker compose exec rabbitmq rabbitmqctl list_queues name messages   (1 message waiting)
-# > docker compose start notification-service
-
-### Eva's notifications -> [] (a few seconds after the start)
-GET {{baseUrl}}/api/notifications?memberId=5
-X-Api-Key: {{apiKey}}
-
-### Part 2: new member Fleur (gets id 6)
+### 3.1 Create a member for this demo (the new id is remembered as {{demoMemberId}})
 POST {{baseUrl}}/api/members
 X-Api-Key: {{apiKey}}
 Content-Type: application/json
 
-{"name": "Fleur de Wit", "cardNumber": "LIB0006", "isBlocked": false}
+{"name": "Demo Member", "cardNumber": "DEMO{{$random.integer(1000, 9999)}}", "isBlocked": false}
 
-### A notification for Fleur
+> {% client.global.set("demoMemberId", response.body.id); %}
+
+### 3.2 Give the member a notification (with an e-mail address, so it has to go when the member goes)
 POST {{baseUrl}}/api/notifications
 X-Api-Key: {{apiKey}}
 Content-Type: application/json
 
-{"memberId": 6, "recipient": "fleur@example.com", "message": "Welcome!"}
+{"memberId": {{demoMemberId}}, "recipient": "demo@example.com", "message": "Welcome!"}
 
-# > docker compose stop rabbitmq
-
-### Delete Fleur -> 202, saga still Completes (the event waits in the outbox)
-DELETE {{baseUrl}}/api/members/6
+### 3.3 The member has 1 notification
+GET {{baseUrl}}/api/notifications?memberId={{demoMemberId}}
 X-Api-Key: {{apiKey}}
 
-### Saga status -> Completed
-GET {{baseUrl}}/api/members/6/deletion
+# > docker compose stop notification-service
+
+### 3.4 Delete the member: 202 Accepted
+DELETE {{baseUrl}}/api/members/{{demoMemberId}}
 X-Api-Key: {{apiKey}}
 
-### Fleur's notification is still there (RabbitMQ is down)
-GET {{baseUrl}}/api/notifications?memberId=6
+### 3.5 The saga is Completed within seconds: it did not wait for the Notification Service
+GET {{baseUrl}}/api/members/{{demoMemberId}}/deletion
 X-Api-Key: {{apiKey}}
 
-# > docker compose start rabbitmq
+# The event is now in RabbitMQ, waiting for its consumer:
+# > docker compose exec rabbitmq rabbitmqctl list_queues name messages consumers
+#   notification-service.member-deleted   1   0      (1 message waiting, nobody listening)
+# In the management page the queue shows Ready: 1.
 
-### Fleur's notifications -> [] (a few seconds after RabbitMQ is back)
-GET {{baseUrl}}/api/notifications?memberId=6
+# > docker compose start notification-service
+# A few seconds later the log shows "member ... was deleted, removed 1 notifications", and the queue is back to 0.
+
+### 3.6 The notification is gone: []
+GET {{baseUrl}}/api/notifications?memberId={{demoMemberId}}
 X-Api-Key: {{apiKey}}
+
+# Afterwards, back to the normal settings:
+# > Remove-Item Env:CIRCUIT_SAMPLING_SECONDS; docker compose up -d --wait api-gateway

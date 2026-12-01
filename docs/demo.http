@@ -174,6 +174,10 @@ Content-Type: application/json
 DELETE {{baseUrl}}/api/members/2
 X-Api-Key: {{apiKey}}
 
+### Bram's notifications are gone too (MemberDeleted event, not a saga step)
+GET {{baseUrl}}/api/notifications?memberId=2
+X-Api-Key: {{apiKey}}
+
 
 # ============================================================================
 # Scenario 6. Delete a member while the Loan Service is down
@@ -212,4 +216,65 @@ X-Api-Key: {{apiKey}}
 
 ### Daan is Deleted
 GET {{baseUrl}}/api/members/4
+X-Api-Key: {{apiKey}}
+
+
+# ============================================================================
+# Scenario 7. Services that are not saga steps
+# Saga + MemberDeleted event through RabbitMQ, Transactional Outbox.
+# ============================================================================
+
+### Eva's notifications (1, with her e-mail address)
+GET {{baseUrl}}/api/notifications?memberId=5
+X-Api-Key: {{apiKey}}
+
+# > docker compose stop notification-service
+
+### Delete Eva -> 202
+DELETE {{baseUrl}}/api/members/5
+X-Api-Key: {{apiKey}}
+
+### Saga status -> Completed within seconds (did not wait for the Notification Service)
+GET {{baseUrl}}/api/members/5/deletion
+X-Api-Key: {{apiKey}}
+
+# > docker compose exec rabbitmq rabbitmqctl list_queues name messages   (1 message waiting)
+# > docker compose start notification-service
+
+### Eva's notifications -> [] (a few seconds after the start)
+GET {{baseUrl}}/api/notifications?memberId=5
+X-Api-Key: {{apiKey}}
+
+### Part 2: new member Fleur (gets id 6)
+POST {{baseUrl}}/api/members
+X-Api-Key: {{apiKey}}
+Content-Type: application/json
+
+{"name": "Fleur de Wit", "cardNumber": "LIB0006", "isBlocked": false}
+
+### A notification for Fleur
+POST {{baseUrl}}/api/notifications
+X-Api-Key: {{apiKey}}
+Content-Type: application/json
+
+{"memberId": 6, "recipient": "fleur@example.com", "message": "Welcome!"}
+
+# > docker compose stop rabbitmq
+
+### Delete Fleur -> 202, saga still Completes (the event waits in the outbox)
+DELETE {{baseUrl}}/api/members/6
+X-Api-Key: {{apiKey}}
+
+### Saga status -> Completed
+GET {{baseUrl}}/api/members/6/deletion
+X-Api-Key: {{apiKey}}
+
+### Fleur's notification is still there (RabbitMQ is down)
+GET {{baseUrl}}/api/notifications?memberId=6
+X-Api-Key: {{apiKey}}
+
+# > docker compose start rabbitmq
+
+### Fleur's notifications -> [] (a few seconds after RabbitMQ is back)
+GET {{baseUrl}}/api/notifications?memberId=6
 X-Api-Key: {{apiKey}}

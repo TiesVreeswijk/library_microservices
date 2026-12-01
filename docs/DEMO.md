@@ -1,6 +1,6 @@
 # Demo script
 
-This is how I demo my library system. It has six scenarios. Each one says what I'm about to
+This is how I demo my library system. It has seven scenarios. Each one says what I'm about to
 show, which pattern it shows, the exact steps, what you should see, and why it matters.
 
 All requests are also in [`demo.http`](demo.http) (Rider / VS Code) and in the Postman
@@ -23,7 +23,8 @@ collection in [`postman/`](postman/), in the same order. The diagrams I point at
    docker compose logs -f api-gateway member-service loan-service
    ```
 
-   Add `book-service` at the end when I show fault injection (scenario 3).
+   Add `book-service` at the end when I show fault injection (scenario 3), and
+   `notification-service` for scenario 7.
 
 3. Open `docs/demo.http` in Rider (or import the Postman collection).
 
@@ -35,9 +36,10 @@ collection in [`postman/`](postman/), in the same order. The diagrams I point at
 | 2 | Bram Jansen | only returned books (2) | 5 |
 | 3 | Carla Bakker | blocked, no loans | – |
 | 4 | Daan Visser | no loans | 6 |
-| 5 | Eva Smit | no loans, spare for repeating 5 or 6 | – |
+| 5 | Eva Smit | no loans | 7 |
 
 There are 7 books. Book 5 (Domain-Driven Design) has its only copy out with Anna.
+The Notification Service has 1 or 2 notifications (with an e-mail address) for every member.
 
 **About "logging in":** my gateway doesn't have a login. Clients send an API key in the
 `X-Api-Key` header (`dev-api-key`, set with `GATEWAY_API_KEY`). The gateway checks it once for
@@ -252,9 +254,12 @@ who it belonged to.
 6. `GET /api/loans`. Bram's two loans are still there, with `"memberId": null`.
 7. `POST /api/loans` with `{"memberId": 2, "bookId": 3}`. **409**: `Member 2 is Deleted and cannot borrow books.`
 8. `DELETE /api/members/2` again. **409**: `Member 2 is already deleted.`
+9. `GET /api/notifications?memberId=2`. `[]`: the Notification Service cleaned up too, but it was
+   never a step in the saga (that's scenario 7).
 
 **What you should see:** in the logs, steps 1 → 2 (pivot passed) → 3 (2 loans anonymized) → 4 →
-`COMPLETED`, all with the same saga id in the Member and Loan Service.
+`COMPLETED`, all with the same saga id in the Member and Loan Service, then
+`Outbox: published ...` and in the Notification Service `member 2 was deleted, removed 2 notifications`.
 
 **Why it matters:** the member is anonymized, not deleted, so the library still knows how often
 a book was borrowed. Step 3 is **idempotent**: calling `POST /loans/anonymize` twice gives the same
@@ -312,26 +317,91 @@ delete has already been made.
 
 ---
 
+## Scenario 7: services that don't have to be in the saga
+
+**What I show:** the answer to "what if you have 20 services?". Only the services that can say
+no are steps in the saga. Everyone else hears about the deletion afterwards through RabbitMQ and
+cleans up in their own time, so they can be down without holding up a deletion.
+
+**Patterns:** Saga + publish/subscribe events, Transactional Outbox, eventual consistency.
+
+**Steps (Notification Service down):**
+
+1. `GET /api/notifications?memberId=5`. Eva has a notification with her e-mail address.
+2. In the terminal: `docker compose stop notification-service`
+3. `DELETE /api/members/5`, then `GET /api/members/5/deletion`. **`Completed` within a few
+   seconds.** The saga did not wait for the Notification Service: it isn't a step.
+4. With the debug file running: open http://localhost:15672 → *Queues*.
+   `notification-service.member-deleted` has **1 message ready**: RabbitMQ keeps it for the
+   service that is down. (Without the debug file:
+   `docker compose exec rabbitmq rabbitmqctl list_queues name messages`.)
+5. In the terminal: `docker compose start notification-service`
+6. Within a few seconds the log says `member 5 was deleted, removed 1 notifications`, the queue
+   is back at 0, and `GET /api/notifications?memberId=5` gives `[]`.
+
+**Steps (RabbitMQ down):**
+
+1. Create a member and a notification for them:
+   `POST /api/members` with `{"name":"Fleur de Wit","cardNumber":"LIB0006","isBlocked":false}`
+   (gives id 6) and `POST /api/notifications` with
+   `{"memberId":6,"recipient":"fleur@example.com","message":"Welcome!"}`.
+2. In the terminal: `docker compose stop rabbitmq`
+3. `DELETE /api/members/6`. The saga still **completes**: the Member Service never needed
+   RabbitMQ for that. The log says `Outbox: could not publish (BrokerUnreachableException ...)`
+   every 2 seconds: the event waits as a row in the `OutboxMessages` table.
+4. In the terminal: `docker compose start rabbitmq`. A few seconds later:
+   `Outbox: published ... after 14.2s in the outbox`, and the Notification Service removes the
+   notification.
+
+**What you should see:** the deletion is never held up by a service that is only interested in
+it. That service catches up when it is back (diagram: [`diagrams/delete-member-saga.md`](diagrams/delete-member-saga.md)).
+
+**Why it matters:** if all 20 services were saga steps, the saga would have to wait for the
+slowest one, and one service being down would stall every deletion. With 99.5% uptime per
+service, all 20 are up at the same moment only about 90% of the time. So I split them:
+
+| Kind | Question | Example | How |
+|---|---|---|---|
+| Saga step | Can it refuse, or must its data be gone before we call the member deleted? | Loan Service (active loans → no) | orchestrated, over HTTP, waits for an answer |
+| Subscriber | Does it only have to clean up, and is "a few minutes later" fine? | Notification Service | `MemberDeleted` event through RabbitMQ |
+
+Two things make this safe:
+
+- **Transactional Outbox.** Step 4 saves "member deleted", "saga completed" *and* the event in
+  one transaction in member_db. A background publisher sends the event afterwards. Publishing
+  directly could lose the event (crash after the save) or announce a deletion that didn't
+  happen (crash before it). Now it is all or nothing, and RabbitMQ being down just means "later".
+- **Idempotent consumers.** The outbox marks the event as sent only after RabbitMQ confirms it,
+  and the consumer acks only after its delete worked. So an event can arrive twice
+  (at-least-once delivery). Deleting a member's notifications twice is harmless.
+
+Adding service 21 that also has to forget members means binding one more queue to the
+`member-deleted` exchange. The Member Service and the saga don't change.
+
+---
+
 ## Reset the demo data
 
 Every scenario changes data (deleted members, anonymized loans). To start over:
 
 ```bash
-docker compose down -v        # -v removes the Postgres volume, so ALL data is gone
+docker compose down -v        # -v removes the Postgres and RabbitMQ volumes, so ALL data is gone
 docker compose up -d --build  # migrations run again and every service seeds its demo data
 ```
 
 Also make sure fault injection is off: no `BOOK_FAULT_*` variables in your shell or `.env`.
 In PowerShell: `Remove-Item Env:BOOK_FAULT_DELAY_MS, Env:BOOK_FAULT_FAILURE_RATE -ErrorAction SilentlyContinue`.
 
-To repeat only scenario 5 or 6 without a reset, use member 5 (Eva Smit) instead.
+To repeat scenario 5, 6 or 7 without a reset, create a new member with `POST /api/members` and
+delete that one.
 
 ## Logs
 
 ```bash
 docker compose logs -f api-gateway member-service loan-service   # during the demo
 docker compose logs -f api-gateway book-service                  # scenario 3
-docker compose logs member-service loan-service | grep <saga id> # one deletion, both services
+docker compose logs -f member-service notification-service       # scenario 7
+docker compose logs member-service loan-service notification-service | grep <saga id> # one deletion, all services
 ```
 
 In PowerShell, use `Select-String <saga id>` instead of `grep`.

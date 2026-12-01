@@ -9,6 +9,7 @@ var services = new Dictionary<string, string>
     ["BookService"] = "book-service",
     ["MemberService"] = "member-service",
     ["LoanService"] = "loan-service",
+    ["NotificationService"] = "notification-service",
 };
 
 builder.Services.AddSingleton(new CircuitStates(services.Values));
@@ -17,7 +18,8 @@ builder.Services.AddSingleton(new CircuitStates(services.Values));
 // Resilience.cs logs the retries, timeouts and circuit state changes itself, so Polly's own logs are off.
 builder.Logging.AddFilter("Polly", LogLevel.None);
 
-// Where the services live, from Services__BookService, Services__MemberService and Services__LoanService.
+// Where the services live, from Services__BookService, Services__MemberService, Services__LoanService
+// and Services__NotificationService.
 // In Docker Compose the service name is the host name, e.g. http://book-service:8080.
 // Each one gets its own HttpClient with a timeout, retry and circuit breaker (see Resilience.cs).
 foreach (var (name, displayName) in services)
@@ -71,10 +73,12 @@ app.Use(async (context, next) =>
 //   /api/books/1          -> book-service   /books/1
 //   /api/members/1        -> member-service /members/1
 //   /api/loans?memberId=1 -> loan-service   /loans?memberId=1
+//   /api/notifications    -> notification-service /notifications
 // {**rest} matches everything after the prefix (also nothing), for every HTTP method.
 MapRoute("/api/books", "BookService");
 MapRoute("/api/members", "MemberService");
 MapRoute("/api/loans", "LoanService");
+MapRoute("/api/notifications", "NotificationService");
 
 // API Composition: one endpoint that combines the Member, Loan and Book Service (see MemberOverview.cs).
 // A route with a fixed segment like /overview wins over {**rest}, so this is not forwarded.

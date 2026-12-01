@@ -1,14 +1,15 @@
 # Library microservices
 
-A library lending system built as microservices. It has an API Gateway, three
-services (Book, Member and Loan Service) and one Postgres container. Every
-service gets its own database, and clients only talk to the gateway.
+A library lending system built as microservices. It has an API Gateway, four
+services (Book, Member, Loan and Notification Service), one Postgres container
+and RabbitMQ. Every service gets its own database, and clients only talk to the gateway.
 
 ```
 services/ApiGateway    API Gateway (the only entry point, port 5000)
 services/BookService   Book Service (.NET 10, Minimal APIs, EF Core + Npgsql)
 services/MemberService Member Service (same setup, its own database)
 services/LoanService   Loan Service (calls the other two over HTTP)
+services/NotificationService  Notification Service (listens to RabbitMQ for MemberDeleted)
 db/init                Postgres init script that creates one database + user per service
 docs                   Project documentation; docs/DEMO.md is the demo script
 docker-compose.yml     Starts Postgres and all services
@@ -34,8 +35,8 @@ empty, inserts the demo data from [docs/DEMO.md](docs/DEMO.md): 7 books, 5 membe
 and 5 loans (member 1 has two books out). Each service seeds only its own database;
 the loan seed and the book copy counts are kept in step by hand.
 
-**Demo:** [docs/DEMO.md](docs/DEMO.md) walks through six scenarios (normal flow,
-a service down, a slow service, and three saga cases). The same requests are in
+**Demo:** [docs/DEMO.md](docs/DEMO.md) walks through seven scenarios (normal flow,
+a service down, a slow service, three saga cases, and the asynchronous cleanup after a saga). The same requests are in
 [docs/demo.http](docs/demo.http) and [docs/postman/](docs/postman/); diagrams are
 in [docs/diagrams/](docs/diagrams/).
 
@@ -60,6 +61,7 @@ removes `/api` and forwards the request to the service that owns the resource:
 | `/api/books/...`     | Book Service `/books/...`   |
 | `/api/members/...`   | Member Service `/members/...` |
 | `/api/loans/...`     | Loan Service `/loans/...`   |
+| `/api/notifications/...` | Notification Service `/notifications/...` |
 | `/health`            | the gateway itself, no key needed |
 
 `/api/books/{id}/checkout` and `/return` give 404: only the Loan Service may
@@ -176,7 +178,7 @@ and `Remove-Item Env:BOOK_FAULT_DELAY_MS` to turn it off again.)
 Every service has a `/health` endpoint that also checks its database. Docker
 Compose calls it every 5 seconds (with `curl`, which the Dockerfiles install),
 so `docker compose ps` shows `healthy` or `unhealthy` per service. The gateway
-waits until all three services are healthy before it starts.
+waits until all four services are healthy before it starts.
 
 ```bash
 curl -H "X-Api-Key: dev-api-key" localhost:5000/api/books
@@ -197,8 +199,10 @@ docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
 ```
 
 Then open http://localhost:5001/swagger (books), http://localhost:5002/swagger
-(members) or http://localhost:5003/swagger (loans). Click an endpoint, then
-**Try it out** and **Execute**. Without the debug file these ports are closed.
+(members), http://localhost:5003/swagger (loans) or http://localhost:5004/swagger
+(notifications). Click an endpoint, then **Try it out** and **Execute**. The
+RabbitMQ management page is on http://localhost:15672 (`library` / `rabbit_password`).
+Without the debug file these ports are closed.
 
 ## Book Service endpoints
 
@@ -283,6 +287,31 @@ the pivot it gives up after `Saga__MaxAttemptsBeforePivot` (default 10) attempts
 and compensates; after the pivot it never gives up. Step 1 also works as a lock:
 the Loan Service refuses new loans while the member is `PendingDeletion`.
 
+**Services that are not steps.** Only services that can refuse the deletion, or
+whose data must be gone before the member counts as deleted, are saga steps. Every
+other service that keeps data about members (now: the Notification Service) hears
+about it afterwards, so it can never hold up a deletion:
+
+1. Step 4 also inserts a `MemberDeleted` event into the `OutboxMessages` table, in
+   the same transaction as the member and the saga (Transactional Outbox).
+2. `OutboxPublisher.cs` sends unpublished rows to the RabbitMQ fanout exchange
+   `member-deleted` every 2 seconds (`Outbox__PollSeconds`), waits for RabbitMQ to
+   confirm, then sets `PublishedAt`. When RabbitMQ is down the rows just wait.
+3. Each interested service binds its own durable queue to that exchange. The
+   Notification Service's queue `notification-service.member-deleted` keeps the
+   event while the service is down; when it is up it deletes the member's
+   notifications and acks the message.
+
+An event can arrive twice (at-least-once delivery), so consumers must be
+idempotent. Deleting the same notifications twice changes nothing. The Member
+Service does not wait for RabbitMQ at startup and its `/health` does not check it.
+A new service that also has to forget members binds one more queue; the saga does
+not change. Diagrams: [docs/diagrams/delete-member-saga.md](docs/diagrams/delete-member-saga.md).
+
+One limit: RabbitMQ only routes a message to queues that exist at that moment. A
+queue is created when its service first starts, so a service added later does not
+get the events from before it existed.
+
 Every saga step is logged with the saga id, and the calls to the Loan Service
 carry it in `X-Correlation-Id`, so one deletion can be followed through both
 services: `docker compose logs -f member-service loan-service`.
@@ -341,6 +370,30 @@ curl -X POST localhost:5000/api/loans \
 curl -H "X-Api-Key: dev-api-key" "localhost:5000/api/loans?memberId=1"
 
 curl -X POST -H "X-Api-Key: dev-api-key" localhost:5000/api/loans/1/return
+```
+
+## Notification Service endpoints
+
+| Method | Path                     | Success | Errors |
+|--------|--------------------------|---------|--------|
+| GET    | /notifications           | 200     |        |
+| GET    | /notifications?memberId=1 | 200    |        |
+| GET    | /notifications/{id}      | 200     | 404    |
+| POST   | /notifications           | 201     | 400    |
+| GET    | /health                  | 200     | 503    |
+
+Stores the messages the library sent to members (`memberId`, `recipient` e-mail,
+`message`). Nothing is really e-mailed. It never calls another service: the member
+id is not checked, and it learns about deleted members only from the
+`MemberDeleted` event (`MemberDeletedConsumer.cs`). RabbitMQ settings come from
+`RabbitMq__Host`, `RabbitMq__User` and `RabbitMq__Password`.
+
+```bash
+curl -H "X-Api-Key: dev-api-key" "localhost:5000/api/notifications?memberId=2"
+
+curl -X POST localhost:5000/api/notifications \
+  -H "X-Api-Key: dev-api-key" -H "Content-Type: application/json" \
+  -d '{"memberId":2,"recipient":"bram@example.com","message":"Your book is due tomorrow."}'
 ```
 
 ## Add an EF Core migration

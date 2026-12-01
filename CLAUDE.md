@@ -9,19 +9,21 @@ can be reasoned about over clever abstractions.
 
 Main pattern: **API Gateway**. Supporting patterns: Database per Service,
 API Composition, Health Check API, Circuit Breaker, Externalized Configuration,
-and (added later, on request) an orchestrated **Saga** for deleting a member.
-All taken from microservices.io.
+and (added later, on request) an orchestrated **Saga** for deleting a member,
+followed by a `MemberDeleted` event through RabbitMQ with a **Transactional
+Outbox** (also on request, after the teacher asked how the saga scales to many
+services). All taken from microservices.io.
 
-Deliberately out of scope: CQRS, Event Sourcing, Transactional Outbox, message
-brokers, Kubernetes and a frontend. Don't introduce them unless asked — they are
-the "if I get more hours" options in the planning doc. The saga runs over plain
-HTTP with its state in member_db, so it does not need a broker.
+Deliberately out of scope: CQRS, Event Sourcing, Kubernetes and a frontend. Don't
+introduce them unless asked — they are the "if I get more hours" options in the
+planning doc. RabbitMQ is used only for the one `MemberDeleted` event; everything
+else (including the saga steps) stays plain HTTP.
 
 ## Plan documents
 
 - `docs/01-semester-project-plan.md` — pattern choice and why, architecture, learning goals
 - `docs/02-sprint-planning.md` — sprint-by-sprint plan, extra-hours options, risks
-- `docs/DEMO.md` — the demo script (six scenarios), with `docs/demo.http`,
+- `docs/DEMO.md` — the demo script (seven scenarios), with `docs/demo.http`,
   `docs/postman/` and `docs/diagrams/` (Mermaid: saga sequence, circuit breaker states)
 - `docs/04-what-i-learned.md` — reflection on the hard parts (saga, failure handling, data ownership)
 
@@ -34,9 +36,11 @@ circuit breaker, and the built-in ASP.NET Core health checks.
 
 ```
 Client -> API Gateway (routing, auth, API Composition, circuit breaker)
-            -> Book Service   -> book_db
-            -> Loan Service   -> loan_db
-            -> Member Service -> member_db
+            -> Book Service         -> book_db
+            -> Loan Service         -> loan_db
+            -> Member Service       -> member_db
+            -> Notification Service -> notification_db
+Member Service --MemberDeleted--> RabbitMQ (exchange member-deleted) --> Notification Service
 ```
 
 Each service owns its own database. Services never reference each other's code or
@@ -74,7 +78,7 @@ changes are logged and shown on `GET /api/diagnostics/circuits` (only when
 (`FaultInjection__DelayMs`, `FaultInjection__FailureRate`, off by default). The
 gateway adds and forwards an `X-Correlation-Id`. Docker Compose healthchecks call
 `/health` with curl (installed in each Dockerfile) and the gateway waits for the
-three services to be healthy.
+four services to be healthy.
 
 Saga: `DELETE /api/members/{id}` starts an orchestrated "delete member" saga in the
 Member Service (`DeletionSagaRunner.cs`, `DeletionSagaWorker.cs`, table
@@ -85,8 +89,19 @@ shows its state. Steps: 1 status `PendingDeletion` (compensatable), 2 Loan Servi
 (`Active`/`PendingDeletion`/`Deleted`); the Loan Service only lends to `Active`
 members. `/loans/active` and `/loans/anonymize` are hidden by the gateway.
 
+Rule for the saga: only services that can refuse the deletion (or whose data must
+be gone first) are steps. Everything else subscribes to the `MemberDeleted` event.
+Step 4 inserts that event into `OutboxMessages` (member_db) in the same transaction;
+`OutboxPublisher.cs` sends it to the RabbitMQ fanout exchange `member-deleted` with
+publisher confirms and sets `PublishedAt`. The Notification Service
+(`services/NotificationService`, port 5004 in debug, notification_db) binds the
+durable queue `notification-service.member-deleted` and deletes that member's
+notifications (`MemberDeletedConsumer.cs`, idempotent, manual ack). Neither the
+Member nor the Notification Service waits for RabbitMQ at startup or checks it in
+`/health`. Each service keeps its own copy of the `MemberDeleted` record.
+
 Seed data (only on empty tables) is the demo data from `docs/DEMO.md`: 7 books,
-5 members, 5 loans. Each service seeds its own database; the loan seed and the
+5 members, 5 loans, 7 notifications. Each service seeds its own database; the loan seed and the
 book copy counts are kept in step by hand.
 
 Sprint 6 (externalized config, logging with a request ID, reflection) is next.

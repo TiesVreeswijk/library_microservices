@@ -173,6 +173,11 @@ POSTGRES_PASSWORD=$(openssl rand -hex 16)
 BOOK_DB_PASSWORD=$(openssl rand -hex 16)
 MEMBER_DB_PASSWORD=$(openssl rand -hex 16)
 LOAN_DB_PASSWORD=$(openssl rand -hex 16)
+NOTIFICATION_DB_PASSWORD=$(openssl rand -hex 16)
+
+# RabbitMQ (MemberDeleted event from the Member Service to the Notification Service)
+RABBITMQ_USER=library
+RABBITMQ_PASSWORD=$(openssl rand -hex 16)
 
 # Clients send this in the X-Api-Key header
 GATEWAY_API_KEY=$(openssl rand -hex 16)
@@ -183,6 +188,23 @@ EOF
 chmod 600 .env
 cat .env
 ```
+
+**VM that was set up before the Notification Service existed:** add the
+`NOTIFICATION_DB_PASSWORD`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD` lines to the
+existing `.env`. The Postgres init script only runs on an empty volume, so create the
+database once by hand (use the password from `.env`):
+
+```bash
+cd /opt/library
+docker compose -f docker-compose.prod.yml exec -T postgres psql -U postgres <<'EOSQL'
+CREATE USER notification_user WITH PASSWORD '<NOTIFICATION_DB_PASSWORD>';
+CREATE DATABASE notification_db OWNER notification_user;
+REVOKE ALL ON DATABASE notification_db FROM PUBLIC;
+EOSQL
+```
+
+Then run the **Notification Service** workflow once (Actions tab → *Run workflow*), and
+redeploy the Member Service and the API Gateway so they get the new settings.
 
 Copy the `GATEWAY_API_KEY` somewhere safe (a password manager); you need it to call the API.
 

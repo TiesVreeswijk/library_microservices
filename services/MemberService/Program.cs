@@ -26,11 +26,17 @@ builder.Services.AddLoanServiceClient(builder.Configuration, loanServiceUrl);
 builder.Services.AddScoped<DeletionSagaRunner>();
 builder.Services.AddHostedService<DeletionSagaWorker>();
 
+// After the saga: the MemberDeleted event goes from the outbox table to RabbitMQ, for the services
+// that are not saga steps (RabbitMq__Host, RabbitMq__User, RabbitMq__Password).
+builder.Services.AddHostedService<OutboxPublisher>();
+
 // Polly logs every attempt by itself; LoanServiceClient.cs and the saga log what matters.
 builder.Logging.AddFilter("Polly", LogLevel.None);
 
 // Health Check API: /health reports Unhealthy (503) when the database cannot be reached,
 // so Docker and later the gateway can tell "running" apart from "working".
+// RabbitMQ is deliberately not checked: without it the Member Service still works, events just
+// wait in the outbox.
 builder.Services.AddHealthChecks().AddDbContextCheck<MemberDbContext>("database");
 
 var app = builder.Build();

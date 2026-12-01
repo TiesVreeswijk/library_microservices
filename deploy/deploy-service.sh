@@ -31,9 +31,9 @@ else
 fi
 
 compose="docker compose -f docker-compose.prod.yml"
-# Start Postgres if it isn't running yet (does nothing when it already runs),
-# and wait until it is healthy so the service can apply its migrations.
-$compose up -d --wait postgres
+# Start Postgres and RabbitMQ if they aren't running yet (does nothing when they already run),
+# and wait until they are healthy so the service can apply its migrations.
+$compose up -d --wait postgres rabbitmq
 # Pull and restart only this service. --no-deps: don't touch any other container.
 $compose pull "$service"
 $compose up -d --no-deps "$service"

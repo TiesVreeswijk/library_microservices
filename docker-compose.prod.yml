@@ -31,6 +31,7 @@ services:
       BOOK_DB_PASSWORD: ${BOOK_DB_PASSWORD:?set BOOK_DB_PASSWORD in .env}
       MEMBER_DB_PASSWORD: ${MEMBER_DB_PASSWORD:?set MEMBER_DB_PASSWORD in .env}
       LOAN_DB_PASSWORD: ${LOAN_DB_PASSWORD:?set LOAN_DB_PASSWORD in .env}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?set NOTIFICATION_DB_PASSWORD in .env}
     volumes:
       - ./db/init:/docker-entrypoint-initdb.d:ro
       - postgres-data:/var/lib/postgresql
@@ -39,6 +40,23 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # Message broker for the MemberDeleted event (Member Service -> Notification Service).
+  # The plain image, without the management web page: nothing on the VM needs it.
+  rabbitmq:
+    image: rabbitmq:4
+    restart: unless-stopped
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   book-service:
     image: ${IMAGE_REGISTRY:?set IMAGE_REGISTRY in .env}/library-book-service:${BOOK_SERVICE_TAG:-latest}
@@ -56,6 +74,9 @@ services:
     environment:
       ConnectionStrings__MemberDb: Host=postgres;Port=5432;Database=member_db;Username=member_user;Password=${MEMBER_DB_PASSWORD};GSS Encryption Mode=Disable
       Services__LoanService: http://loan-service:8080
+      RabbitMq__Host: rabbitmq
+      RabbitMq__User: ${RABBITMQ_USER}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD}
     depends_on:
       postgres:
         condition: service_healthy
@@ -73,6 +94,19 @@ services:
         condition: service_healthy
     healthcheck: *service-healthcheck
 
+  notification-service:
+    image: ${IMAGE_REGISTRY:?set IMAGE_REGISTRY in .env}/library-notification-service:${NOTIFICATION_SERVICE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      ConnectionStrings__NotificationDb: Host=postgres;Port=5432;Database=notification_db;Username=notification_user;Password=${NOTIFICATION_DB_PASSWORD};GSS Encryption Mode=Disable
+      RabbitMq__Host: rabbitmq
+      RabbitMq__User: ${RABBITMQ_USER}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+
   # Still the only service with a published port. On the VM it listens on port 80.
   api-gateway:
     image: ${IMAGE_REGISTRY:?set IMAGE_REGISTRY in .env}/library-api-gateway:${API_GATEWAY_TAG:-latest}
@@ -81,6 +115,7 @@ services:
       Services__BookService: http://book-service:8080
       Services__MemberService: http://member-service:8080
       Services__LoanService: http://loan-service:8080
+      Services__NotificationService: http://notification-service:8080
       Gateway__ApiKey: ${GATEWAY_API_KEY:?set GATEWAY_API_KEY in .env}
     ports:
       - "80:8080"
@@ -94,7 +129,10 @@ services:
         condition: service_healthy
       loan-service:
         condition: service_healthy
+      notification-service:
+        condition: service_healthy
     healthcheck: *service-healthcheck
 
 volumes:
   postgres-data:
+  rabbitmq-data:

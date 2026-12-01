@@ -3,7 +3,10 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
 #
-# Swagger: http://localhost:5001/swagger (books), :5002 (members), :5003 (loans)
+# Swagger: http://localhost:5001/swagger (books), :5002 (members), :5003 (loans), :5004 (notifications)
+# RabbitMQ management page: http://localhost:15672 (user/password: RABBITMQ_USER / RABBITMQ_PASSWORD,
+# default library / rabbit_password). Under "Queues" you can see MemberDeleted events waiting while
+# the Notification Service is stopped.
 services:
   book-service:
     ports:
@@ -14,3 +17,9 @@ services:
   loan-service:
     ports:
       - "5003:8080"
+  notification-service:
+    ports:
+      - "5004:8080"
+  rabbitmq:
+    ports:
+      - "15672:15672"

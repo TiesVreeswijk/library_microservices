@@ -6,6 +6,7 @@ public class MemberDbContext(DbContextOptions<MemberDbContext> options) : DbCont
 {
     public DbSet<Member> Members => Set<Member>();
     public DbSet<DeletionSaga> DeletionSagas => Set<DeletionSaga>();
+    public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -19,5 +20,9 @@ public class MemberDbContext(DbContextOptions<MemberDbContext> options) : DbCont
         // The worker looks for sagas that are not finished yet.
         modelBuilder.Entity<DeletionSaga>().HasIndex(s => s.State);
         modelBuilder.Entity<DeletionSaga>().HasIndex(s => s.MemberId);
+
+        // The outbox publisher looks for messages that are not published yet.
+        modelBuilder.Entity<OutboxMessage>().Property(m => m.Payload).HasColumnType("jsonb");
+        modelBuilder.Entity<OutboxMessage>().HasIndex(m => m.PublishedAt);
     }
 }

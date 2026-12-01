@@ -1,0 +1,24 @@
+# Notification Service pipeline. Only runs when something in services/NotificationService changes,
+# so a change in another service never rebuilds or redeploys this one.
+name: Notification Service
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/NotificationService/**"
+      - ".github/workflows/notification-service.yml"
+  # Adds a "Run workflow" button in the Actions tab, used for the first deploy.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-deploy:
+    uses: ./.github/workflows/build-and-deploy.yml
+    with:
+      service: notification-service
+      context: services/NotificationService
+      tag-variable: NOTIFICATION_SERVICE_TAG

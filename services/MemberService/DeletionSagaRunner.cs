@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Polly;
 
 namespace MemberService;
@@ -20,6 +21,15 @@ namespace MemberService;
 // The runner saves the saga after every step. The worker (DeletionSagaWorker) calls RunAsync for
 // every saga that is not finished, so after a crash or an unreachable Loan Service it continues
 // where it stopped.
+//
+// Which services are steps in the saga, and which are not:
+// Only services that can REFUSE the deletion, or whose data must be gone before we can call the
+// member deleted, are steps here (each one the saga has to wait for). Right now that is the Loan
+// Service: it says no while books are still out, and the loan history must be anonymized.
+// Every other service that keeps data about members (now: the Notification Service) is NOT a step.
+// Step 4 puts a MemberDeleted event in the outbox, it is published to RabbitMQ, and those services
+// clean up asynchronously, whenever they are up. So the saga stays the same size when more of those
+// services are added, and one of them being down never holds up a deletion.
 public class DeletionSagaRunner(MemberDbContext db, LoanServiceClient loans, ILogger<DeletionSagaRunner> logger, IConfiguration config)
 {
     // Before the pivot we may still give up (and compensate) when the Loan Service stays away.
@@ -103,8 +113,9 @@ public class DeletionSagaRunner(MemberDbContext db, LoanServiceClient loans, ILo
         return true;
     }
 
-    // Step 4 (retryable): anonymize the member itself. The member and the saga are both in member_db,
-    // so this change and "saga completed" are saved in one local transaction (one SaveChanges).
+    // Step 4 (retryable): anonymize the member itself and announce it. The member, the saga and the
+    // outbox are all in member_db, so these three changes are saved in one local transaction (one
+    // SaveChanges): either the member is deleted AND the event will be published, or neither.
     private async Task<bool> AnonymizeMemberAsync(DeletionSaga saga, CancellationToken cancel)
     {
         var member = await db.Members.FindAsync([saga.MemberId], cancel)
@@ -116,9 +127,22 @@ public class DeletionSagaRunner(MemberDbContext db, LoanServiceClient loans, ILo
 
         saga.CurrentStep = SagaStep.Done;
         saga.State = SagaState.Completed;
+
+        // Not sent to RabbitMQ here, only written down. OutboxPublisher sends it (see OutboxMessage.cs).
+        var now = DateTime.UtcNow;
+        db.OutboxMessages.Add(new OutboxMessage
+        {
+            Id = Guid.NewGuid(),
+            Exchange = MemberDeleted.Exchange,
+            Payload = JsonSerializer.Serialize(new MemberDeleted(saga.MemberId, saga.Id, now), JsonSerializerOptions.Web),
+            CorrelationId = saga.Id.ToString(),
+            CreatedAt = now,
+        });
+
         await SaveAsync(saga, cancel);
 
-        logger.LogInformation("Saga {SagaId} member {MemberId}: step 4 AnonymizeMember done, saga COMPLETED", saga.Id, saga.MemberId);
+        logger.LogInformation("Saga {SagaId} member {MemberId}: step 4 AnonymizeMember done, saga COMPLETED, MemberDeleted event in the outbox",
+            saga.Id, saga.MemberId);
         return true;
     }
 

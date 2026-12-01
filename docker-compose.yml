@@ -18,6 +18,7 @@ services:
       BOOK_DB_PASSWORD: ${BOOK_DB_PASSWORD:-book_password}
       MEMBER_DB_PASSWORD: ${MEMBER_DB_PASSWORD:-member_password}
       LOAN_DB_PASSWORD: ${LOAN_DB_PASSWORD:-loan_password}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:-notification_password}
     volumes:
       - ./db/init:/docker-entrypoint-initdb.d:ro
       - postgres-data:/var/lib/postgresql
@@ -27,6 +28,25 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # Message broker for events that do not need an answer. Now only one: MemberDeleted, published by
+  # the Member Service after the deletion saga, received by the Notification Service.
+  # The management web page (http://localhost:15672) is opened by docker-compose.debug.yml.
+  rabbitmq:
+    image: rabbitmq:4-management
+    # RabbitMQ stores its data under its node name, which contains the host name. A fixed host name
+    # means a recreated container finds its queues (and the messages in them) again.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-library}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-rabbit_password}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   book-service:
     build: ./services/BookService
@@ -49,9 +69,14 @@ services:
       Services__LoanService: http://loan-service:8080
       # How often the saga tries step 2 (the pivot) before it gives up and compensates.
       Saga__MaxAttemptsBeforePivot: ${SAGA_MAX_ATTEMPTS_BEFORE_PIVOT:-10}
+      # After the saga, the MemberDeleted event goes through the outbox to RabbitMQ (OutboxPublisher.cs).
+      RabbitMq__Host: rabbitmq
+      RabbitMq__User: ${RABBITMQ_USER:-library}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD:-rabbit_password}
       Logging__LogLevel__Microsoft.AspNetCore: Warning
       Logging__LogLevel__System.Net.Http.HttpClient: Warning
       Logging__LogLevel__Microsoft.EntityFrameworkCore: Warning
+    # Deliberately no depends_on rabbitmq: when RabbitMQ is down, events wait in the outbox table.
     depends_on:
       postgres:
         condition: service_healthy
@@ -74,6 +99,22 @@ services:
         condition: service_healthy
     healthcheck: *service-healthcheck
 
+  # Not a step in the deletion saga: it only listens for MemberDeleted events (MemberDeletedConsumer.cs).
+  notification-service:
+    build: ./services/NotificationService
+    environment:
+      ConnectionStrings__NotificationDb: Host=postgres;Port=5432;Database=notification_db;Username=notification_user;Password=${NOTIFICATION_DB_PASSWORD:-notification_password};GSS Encryption Mode=Disable
+      RabbitMq__Host: rabbitmq
+      RabbitMq__User: ${RABBITMQ_USER:-library}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD:-rabbit_password}
+      Logging__LogLevel__Microsoft.AspNetCore: Warning
+      Logging__LogLevel__Microsoft.EntityFrameworkCore: Warning
+    # Also no depends_on rabbitmq: the consumer keeps trying to connect, the API works without it.
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck: *service-healthcheck
+
   # The only service with a port on your machine: clients reach everything through the gateway.
   # The other services are only reachable inside the Docker network (see docker-compose.debug.yml).
   api-gateway:
@@ -82,6 +123,7 @@ services:
       Services__BookService: http://book-service:8080
       Services__MemberService: http://member-service:8080
       Services__LoanService: http://loan-service:8080
+      Services__NotificationService: http://notification-service:8080
       Gateway__ApiKey: ${GATEWAY_API_KEY:-dev-api-key}
       # Demo endpoint GET /api/diagnostics/circuits (off in docker-compose.prod.yml).
       Gateway__EnableDiagnostics: "true"
@@ -106,7 +148,10 @@ services:
         condition: service_healthy
       loan-service:
         condition: service_healthy
+      notification-service:
+        condition: service_healthy
     healthcheck: *service-healthcheck
 
 volumes:
   postgres-data:
+  rabbitmq-data:
